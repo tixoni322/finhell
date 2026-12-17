@@ -26,13 +26,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
-from . import ai, auth as auth_service
+from . import ai, auth as auth_service, security
 from .engine import DISCLAIMER, run_optimization
 from .instruments import build_assets, liquidity_label, scenario_templates
-from .jobs import JOBS
+from .jobs import JOBS, JobLimitError, JobQueueFullError
 from .market_data import default_macro, get_macro_snapshot
 from .models import (
     AIChatRequest,
@@ -163,7 +163,14 @@ def _token_http_error(exc: auth_service.TokenError) -> HTTPException:
     status_code=201,
     summary="Регистрация по email",
 )
-def auth_register(request: AuthRegisterRequest) -> AuthResponse:
+def auth_register(
+    request: AuthRegisterRequest,
+    http_request: Request,
+) -> AuthResponse:
+    security.enforce(
+        security.REGISTER_IP,
+        security.register_ip_key(http_request),
+    )
     try:
         user, token = auth_service.register(
             request.email,
@@ -186,17 +193,27 @@ def auth_register(request: AuthRegisterRequest) -> AuthResponse:
     response_model=AuthResponse,
     summary="Вход по email",
 )
-def auth_login(request: AuthLoginRequest) -> AuthResponse:
+def auth_login(
+    request: AuthLoginRequest,
+    http_request: Request,
+) -> AuthResponse:
+    ip_key = security.login_ip_key(http_request)
+    account_key = security.login_account_key(http_request, request.email)
+    security.ensure_not_limited(security.LOGIN_IP, ip_key)
+    security.ensure_not_limited(security.LOGIN_ACCOUNT, account_key)
+    security.hit(security.LOGIN_IP, ip_key)
     try:
         user, token = auth_service.login(request.email, request.password)
     except auth_service.ValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except auth_service.InvalidCredentialsError as exc:
+        security.hit(security.LOGIN_ACCOUNT, account_key)
         raise HTTPException(
             status_code=401,
             detail=str(exc),
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+    security.reset(security.LOGIN_ACCOUNT, account_key)
     return AuthResponse(
         token=token,
         expires_in=auth_service.TOKEN_TTL_SECONDS,
@@ -215,13 +232,14 @@ def auth_me(
     return AuthMeResponse(user=AuthUser(**user))
 
 
-@router.post("/auth/logout", summary="Выход (токен удаляет клиент)")
+@router.post("/auth/logout", summary="Выход и отзыв токенов")
 def auth_logout(
-    _user: Dict[str, Any] = Depends(auth_service.current_user),
+    user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> Dict[str, str]:
+    auth_service.revoke_tokens(user["id"])
     return {
         "status": "ok",
-        "message": "Токен удаляется на клиенте; сервер его не хранит.",
+        "message": "Токены отозваны на сервере. Войдите снова, чтобы получить новый.",
     }
 
 
@@ -244,6 +262,10 @@ def tokens_status(
 def tokens_ad_start(
     user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> AdStartResponse:
+    security.enforce(
+        security.AD_USER,
+        security.user_key("ad-start", user["id"]),
+    )
     try:
         return AdStartResponse(**auth_service.start_ad(user["id"]))
     except auth_service.TokenError as exc:
@@ -259,6 +281,10 @@ def tokens_ad_complete(
     request: AdCompleteRequest,
     user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> AdCompleteResponse:
+    security.enforce(
+        security.AD_USER,
+        security.user_key("ad-complete", user["id"]),
+    )
     try:
         return AdCompleteResponse(
             **auth_service.complete_ad(user["id"], request.session_id)
@@ -269,19 +295,33 @@ def tokens_ad_complete(
 
 @router.get("/macro", response_model=MacroSnapshot, summary="Макросрез и источники")
 def macro_snapshot(
+    http_request: Request,
     refresh: bool = Query(
         False,
         description="Попробовать обновить данные ЦБ РФ и MOEX ISS (может занять несколько секунд).",
     ),
 ) -> MacroSnapshot:
+    security.enforce(security.MACRO_IP, security.ip_key("macro", http_request))
+    if refresh:
+        security.enforce(
+            security.MACRO_REFRESH_IP,
+            security.ip_key("macro-refresh", http_request),
+        )
     return get_macro_snapshot(refresh=refresh)
 
 
 @router.post("/macro", response_model=MacroSnapshot, summary="Макросрез с ручными переопределениями")
 def macro_override(
     overrides: MarketOverrides,
+    http_request: Request,
     refresh: bool = Query(False),
 ) -> MacroSnapshot:
+    security.enforce(security.MACRO_IP, security.ip_key("macro", http_request))
+    if refresh:
+        security.enforce(
+            security.MACRO_REFRESH_IP,
+            security.ip_key("macro-refresh", http_request),
+        )
     return get_macro_snapshot(refresh=refresh, overrides=overrides)
 
 
@@ -346,6 +386,7 @@ def instruments_catalog() -> Dict[str, object]:
 
 @router.get("/scenarios", summary="Шаблоны сценариев под профиль")
 def scenarios_preview(
+    http_request: Request,
     capital: float = Query(500_000, ge=0),
     monthly: float = Query(20_000, ge=0),
     horizon_months: int = Query(60, ge=1, le=600),
@@ -354,6 +395,10 @@ def scenarios_preview(
 ) -> Dict[str, object]:
     from .models import LiquidityNeed, RiskTolerance, UserProfile
 
+    security.enforce(
+        security.PUBLIC_IP,
+        security.ip_key("scenarios", http_request),
+    )
     try:
         profile = UserProfile(
             capital=capital,
@@ -393,6 +438,10 @@ def optimize_sync(
     request: OptimizeRequest,
     user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> OptimizeResponse:
+    security.enforce(
+        security.OPTIMIZE_USER,
+        security.user_key("optimize", user["id"]),
+    )
     if request.options.monte_carlo_paths > SYNC_PATH_LIMIT:
         raise HTTPException(
             status_code=413,
@@ -432,6 +481,10 @@ def optimize_async(
     request: OptimizeRequest,
     user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> Dict[str, object]:
+    security.enforce(
+        security.ASYNC_USER,
+        security.user_key("optimize-async", user["id"]),
+    )
     try:
         charged = auth_service.charge_calculation(
             user["id"],
@@ -446,6 +499,15 @@ def optimize_async(
             user_id=user["id"],
             charged_tokens=charged["spent"],
         )
+    except (JobLimitError, JobQueueFullError) as exc:
+        auth_service.refund_tokens(
+            user["id"], charged["spent"], meta="async:queue_limit"
+        )
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "job_limit", "message": str(exc)},
+            headers={"Retry-After": "10"},
+        ) from exc
     except Exception:
         auth_service.refund_tokens(
             user["id"], charged["spent"], meta="async:submit_error"
@@ -493,8 +555,9 @@ def jobs_list(
 @router.post("/ai/explain", response_model=AIExplanation, summary="AI-объяснение расчёта")
 def ai_explain(
     request: AIContextRequest,
-    _user: Dict[str, Any] = Depends(auth_service.current_user),
+    user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> AIExplanation:
+    security.enforce(security.AI_USER, security.user_key("ai", user["id"]))
     try:
         return ai.explain(
             context_id=request.context_id,
@@ -508,8 +571,9 @@ def ai_explain(
 @router.post("/ai/explain/stream", summary="AI-объяснение (SSE)")
 def ai_explain_stream(
     request: AIContextRequest,
-    _user: Dict[str, Any] = Depends(auth_service.current_user),
+    user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> StreamingResponse:
+    security.enforce(security.AI_USER, security.user_key("ai", user["id"]))
     generator = ai.stream_explanation(
         context_id=request.context_id,
         context=request.context,
@@ -525,8 +589,9 @@ def ai_explain_stream(
 @router.post("/ai/chat", response_model=AIChatResponse, summary="Чат по расчёту")
 def ai_chat(
     request: AIChatRequest,
-    _user: Dict[str, Any] = Depends(auth_service.current_user),
+    user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> AIChatResponse:
+    security.enforce(security.AI_USER, security.user_key("ai", user["id"]))
     try:
         return ai.chat(
             context_id=request.context_id,
@@ -542,8 +607,9 @@ def ai_chat(
 @router.post("/ai/chat/stream", summary="Чат по расчёту (SSE)")
 def ai_chat_stream(
     request: AIChatRequest,
-    _user: Dict[str, Any] = Depends(auth_service.current_user),
+    user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> StreamingResponse:
+    security.enforce(security.AI_USER, security.user_key("ai", user["id"]))
     generator = ai.stream_chat(
         context_id=request.context_id,
         context=request.context,
@@ -559,7 +625,14 @@ def ai_chat_stream(
 
 
 @router.post("/compare/rent-vs-buy", summary="Сравнение аренды и покупки")
-def compare_rent_vs_buy(request: RentVsBuyRequest) -> Dict[str, object]:
+def compare_rent_vs_buy(
+    request: RentVsBuyRequest,
+    http_request: Request,
+) -> Dict[str, object]:
+    security.enforce(
+        security.PUBLIC_IP,
+        security.ip_key("compare", http_request),
+    )
     down_payment = (
         request.down_payment
         if request.down_payment is not None
@@ -646,7 +719,14 @@ def compare_rent_vs_buy(request: RentVsBuyRequest) -> Dict[str, object]:
 
 
 @router.post("/compare/prepay-vs-invest", summary="Досрочное погашение vs инвестирование")
-def compare_prepay_vs_invest(request: PrepayVsInvestRequest) -> Dict[str, object]:
+def compare_prepay_vs_invest(
+    request: PrepayVsInvestRequest,
+    http_request: Request,
+) -> Dict[str, object]:
+    security.enforce(
+        security.PUBLIC_IP,
+        security.ip_key("compare", http_request),
+    )
     prepay_capital = min(request.capital, request.balance)
     years = request.horizon_months / 12.0
     saved_interest = prepay_capital * request.annual_rate * years

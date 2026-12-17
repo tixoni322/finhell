@@ -13,7 +13,8 @@ import uuid
 
 _TEMP_DIR = tempfile.TemporaryDirectory()
 os.environ["FINHELL_DB_PATH"] = os.path.join(_TEMP_DIR.name, "auth-test.db")
-os.environ["FINHELL_AUTH_SECRET"] = "finhell-test-secret"
+os.environ["FINHELL_AUTH_SECRET"] = "finhell-test-secret-0123456789abcdef"
+os.environ["FINHELL_RATE_LIMIT_ENABLED"] = "0"
 os.environ["FINHELL_PBKDF2_ITERATIONS"] = "1000"
 os.environ["FINHELL_AD_DURATION_SECONDS"] = "0"
 os.environ["FINHELL_AD_COOLDOWN_SECONDS"] = "0"

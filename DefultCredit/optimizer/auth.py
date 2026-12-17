@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -50,7 +51,10 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
-PBKDF2_ITERATIONS = int(os.getenv("FINHELL_PBKDF2_ITERATIONS", "210000"))
+PBKDF2_ITERATIONS = int(os.getenv("FINHELL_PBKDF2_ITERATIONS", "600000"))
+MIN_SECRET_BYTES = 32
+MAX_PBKDF2_ITERATIONS = 5_000_000
+MAX_TOKEN_LENGTH = 4096
 TOKEN_TTL_SECONDS = int(
     os.getenv("FINHELL_TOKEN_TTL_SECONDS", str(60 * 60 * 24 * 30))
 )
@@ -186,7 +190,8 @@ def _ensure_schema() -> None:
                     created_at TEXT NOT NULL,
                     last_login_at TEXT,
                     tokens INTEGER NOT NULL DEFAULT 0,
-                    premium_until REAL NOT NULL DEFAULT 0
+                    premium_until REAL NOT NULL DEFAULT 0,
+                    token_version INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -201,6 +206,10 @@ def _ensure_schema() -> None:
             if "premium_until" not in columns:
                 connection.execute(
                     "ALTER TABLE users ADD COLUMN premium_until REAL NOT NULL DEFAULT 0"
+                )
+            if "token_version" not in columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
                 )
             connection.execute(
                 """
@@ -262,15 +271,57 @@ def _secret() -> bytes:
             return _secret_cache
         from_env = os.getenv("FINHELL_AUTH_SECRET", "").strip()
         if from_env:
-            _secret_cache = from_env.encode("utf-8")
+            raw = from_env.encode("utf-8")
+            if len(raw) < MIN_SECRET_BYTES:
+                raise RuntimeError(
+                    "FINHELL_AUTH_SECRET слишком короткий: нужно не менее "
+                    f"{MIN_SECRET_BYTES} байт. Сгенерируйте секрет командой "
+                    "python -c \"import secrets; print(secrets.token_urlsafe(48))\"."
+                )
+            _secret_cache = raw
             return _secret_cache
         path = _db_path().parent / "auth_secret"
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            _secret_cache = path.read_bytes()
+            value = path.read_bytes()
+            if len(value) < MIN_SECRET_BYTES:
+                raise RuntimeError(
+                    f"Файл {path} слишком короткий для ключа подписи. "
+                    "Удалите его или замените случайным секретом длиной "
+                    f"не менее {MIN_SECRET_BYTES} байт."
+                )
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            _secret_cache = value
         else:
-            value = secrets.token_bytes(32)
-            path.write_bytes(value)
+            value = secrets.token_bytes(48)
+            # Создаём файл сразу с закрытыми правами, не оставляя окна,
+            # когда секрет доступен на чтение всем пользователям.
+            try:
+                descriptor = os.open(
+                    str(path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
+                # Другой процесс успел создать секрет раньше.
+                value = path.read_bytes()
+                if len(value) < MIN_SECRET_BYTES:
+                    raise RuntimeError(
+                        f"Файл {path} слишком короткий для ключа подписи."
+                    )
+                _secret_cache = value
+                return _secret_cache
+            try:
+                os.write(descriptor, value)
+            finally:
+                os.close(descriptor)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
             _secret_cache = value
         return _secret_cache
 
@@ -306,11 +357,14 @@ def _verify_password(password: str, stored: str) -> bool:
             return False
         salt = _b64d(salt_b64)
         expected = _b64d(digest_b64)
+        rounds = int(iterations)
+        if rounds < 1000 or rounds > MAX_PBKDF2_ITERATIONS:
+            return False
         actual = hashlib.pbkdf2_hmac(
             "sha256",
             password.encode("utf-8"),
             salt,
-            int(iterations),
+            rounds,
         )
         return hmac.compare_digest(actual, expected)
     except (ValueError, TypeError):
@@ -363,6 +417,7 @@ def _row_to_user(row: sqlite3.Row) -> Dict[str, Any]:
         "name": row["name"],
         "created_at": row["created_at"],
         "tokens": int(row["tokens"]),
+        "token_version": int(row["token_version"]),
     }
     payload.update(_premium_payload(float(row["premium_until"] or 0.0)))
     return payload
@@ -402,8 +457,9 @@ def register(email: str, password: str, name: str = "") -> Tuple[Dict[str, Any],
         "premium": False,
         "premium_until": None,
         "premium_days_left": 0,
+        "token_version": 0,
     }
-    return user, create_token(user_id, email)
+    return user, create_token(user_id, email, token_version=0)
 
 
 def login(email: str, password: str) -> Tuple[Dict[str, Any], str]:
@@ -425,7 +481,11 @@ def login(email: str, password: str) -> Tuple[Dict[str, Any], str]:
         )
 
     user = _row_to_user(row)
-    return user, create_token(row["id"], row["email"])
+    return user, create_token(
+        row["id"],
+        row["email"],
+        token_version=int(row["token_version"]),
+    )
 
 
 def get_user(user_id: str) -> Optional[Dict[str, Any]]:
@@ -438,11 +498,34 @@ def get_user(user_id: str) -> Optional[Dict[str, Any]]:
     return _row_to_user(row) if row is not None else None
 
 
+def revoke_tokens(user_id: str) -> None:
+    """Отзывает все ранее выданные токены пользователя.
+
+    Версия хранится в users.token_version и входит в подпись токена.
+    Увеличение версии делает старые токены недействительными.
+    """
+
+    _ensure_schema()
+    with closing(_connect()) as connection, connection:
+        cursor = connection.execute(
+            "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+            (user_id,),
+        )
+        if cursor.rowcount == 0:
+            raise ValidationError("Пользователь не найден.")
+
+
 def user_count() -> int:
     _ensure_schema()
     with closing(_connect()) as connection:
         row = connection.execute("SELECT COUNT(*) AS total FROM users").fetchone()
     return int(row["total"]) if row is not None else 0
+
+
+def validate_config() -> None:
+    """Проверяет критичные настройки при старте приложения."""
+
+    _secret()
 
 
 def premium_status(user_id: str) -> Dict[str, Any]:
@@ -910,11 +993,12 @@ def complete_ad(user_id: str, session_id: str) -> Dict[str, Any]:
     }
 
 
-def create_token(user_id: str, email: str) -> str:
+def create_token(user_id: str, email: str, token_version: int = 0) -> str:
     issued_at = int(time.time())
     payload = {
         "sub": user_id,
         "email": email,
+        "ver": max(0, int(token_version)),
         "iat": issued_at,
         "exp": issued_at + TOKEN_TTL_SECONDS,
     }
@@ -930,6 +1014,8 @@ def create_token(user_id: str, email: str) -> str:
 
 
 def decode_token(token: str) -> Dict[str, Any]:
+    if not token or len(token) > MAX_TOKEN_LENGTH:
+        raise AuthError("Недействительный токен.")
     try:
         body, signature = token.split(".", 1)
         expected = hmac.new(
@@ -940,14 +1026,16 @@ def decode_token(token: str) -> Dict[str, Any]:
         if not hmac.compare_digest(_b64d(signature), expected):
             raise AuthError("Недействительный токен.")
         payload = json.loads(_b64d(body).decode("utf-8"))
-        if not isinstance(payload, dict) or not payload.get("sub"):
+        if not isinstance(payload, dict) or not isinstance(payload.get("sub"), str):
+            raise AuthError("Недействительный токен.")
+        if not payload["sub"] or len(payload["sub"]) > 128:
             raise AuthError("Недействительный токен.")
         if int(payload.get("exp", 0)) < int(time.time()):
             raise AuthError("Срок действия токена истёк. Войдите снова.")
         return payload
     except AuthError:
         raise
-    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+    except (ValueError, TypeError, json.JSONDecodeError, binascii.Error) as exc:
         raise AuthError("Недействительный токен.") from exc
 
 
@@ -972,6 +1060,16 @@ def current_user(
     user = get_user(str(payload["sub"]))
     if user is None:
         raise unauthorized
+    try:
+        token_version = int(payload.get("ver", 0))
+    except (TypeError, ValueError):
+        raise unauthorized
+    if token_version != int(user.get("token_version", 0)):
+        raise HTTPException(
+            status_code=401,
+            detail="Токен отозван. Войдите снова.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 

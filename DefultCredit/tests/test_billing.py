@@ -11,7 +11,8 @@ from unittest import mock
 if "FINHELL_DB_PATH" not in os.environ:
     _TEMP_DIR = tempfile.TemporaryDirectory()
     os.environ["FINHELL_DB_PATH"] = os.path.join(_TEMP_DIR.name, "billing-test.db")
-    os.environ["FINHELL_AUTH_SECRET"] = "finhell-test-secret"
+    os.environ["FINHELL_AUTH_SECRET"] = "finhell-test-secret-0123456789abcdef"
+    os.environ["FINHELL_RATE_LIMIT_ENABLED"] = "0"
     os.environ["FINHELL_PBKDF2_ITERATIONS"] = "1000"
 
 os.environ["FINHELL_PAYMENT_PROVIDER"] = "demo"

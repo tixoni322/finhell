@@ -20,10 +20,10 @@
 
 ```powershell
 # доступ только с этого компьютера
-.\myvenv\Scripts\python.exe -m uvicorn DefultCredit.simulator:app --host 127.0.0.1 --port 8002
+.\myvenv\Scripts\python.exe -m uvicorn DefultCredit.simulator:app --host 127.0.0.1 --port 8002 --no-server-header
 
 # доступ с телефона в той же Wi-Fi сети
-.\myvenv\Scripts\python.exe -m uvicorn DefultCredit.simulator:app --host 0.0.0.0 --port 8002
+.\myvenv\Scripts\python.exe -m uvicorn DefultCredit.simulator:app --host 0.0.0.0 --port 8002 --no-server-header
 ```
 
 Открыть:
@@ -60,6 +60,53 @@
 `/billing/demo/{order_id}`, в приложении покупку завершает кнопка
 «Завершить демо». Реальные платежи включаются только после настройки ключей.
 
+## Безопасность
+
+Бэкенд по умолчанию включает базовую защиту; для LAN-запуска ничего
+дополнительно настраивать не нужно.
+
+- **Секрет токенов:** `FINHELL_AUTH_SECRET` должен быть не короче 32 байт,
+  иначе приложение не стартует. Без переменной окружения создаётся
+  `DefultCredit/data/auth_secret` (48 случайных байт, права `0600` на POSIX).
+  Для production сгенерируйте секрет:
+  `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+- **Пароли:** PBKDF2-HMAC-SHA256 с индивидуальной солью; при проверке
+  отклоняются подозрительно большие значения итераций из БД.
+- **Отзыв токенов:** `POST /api/v2/auth/logout` увеличивает версию токенов
+  пользователя, поэтому старые токены всех устройств сразу получают 401.
+- **Лимиты запросов (in-memory, sliding window):** вход — 30 попыток/15 мин
+  с IP и 8 ошибок/15 мин на email+IP, регистрация — 10/час с IP, расчёты —
+  30/мин на пользователя, async-расчёты — 10/мин, AI — 30/мин, checkout —
+  10/мин, демо-оплата и вебхук — по IP, обновление макроданных —
+  6/мин с IP. Ответ 429 содержит `Retry-After` и `code: "rate_limited"`.
+  Переопределение: `FINHELL_RATE_LIMIT_REGISTER_PER_HOUR`,
+  `FINHELL_RATE_LIMIT_LOGIN_PER_15MIN`, `FINHELL_RATE_LIMIT_LOGIN_FAILURES`,
+  `FINHELL_RATE_LIMIT_OPTIMIZE_PER_MIN`, `FINHELL_RATE_LIMIT_ASYNC_PER_MIN`,
+  `FINHELL_RATE_LIMIT_AI_PER_MIN`, `FINHELL_RATE_LIMIT_CHECKOUT_PER_MIN`,
+  `FINHELL_RATE_LIMIT_REFRESH_PER_MIN`. Для тестов лимиты отключаются
+  `FINHELL_RATE_LIMIT_ENABLED=0` (в production не используйте).
+- **Лимиты ресурсов:** тела запросов больше `FINHELL_MAX_BODY_BYTES`
+  (1 МиБ) получают 413; одновременно активных фоновых расчётов не больше
+  `OPTIMIZER_MAX_ACTIVE_JOBS_PER_USER` (3) на пользователя и
+  `OPTIMIZER_MAX_ACTIVE_JOBS` (64) всего; незавершённых заказов —
+  `FINHELL_MAX_PENDING_ORDERS` (20) на пользователя.
+- **Заголовки:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-*`,
+  CSP для HTML-страниц (для `/docs` отдельная политика с CDN Swagger/ReDoc),
+  `Cache-Control: no-store` для `/api/*`, заголовок `Server` скрывается
+  приложением и флагом uvicorn `--no-server-header` (в `start_lan.ps1` указан).
+  За `FINHELL_HSTS=1` включается HSTS — используйте только за HTTPS.
+- **Хост и документация:** `FINHELL_ALLOWED_HOSTS=example.com,192.168.1.10`
+  включает проверку `Host`; `FINHELL_DOCS_ENABLED=0` отключает `/docs`,
+  `/redoc` и `/openapi.json` в production.
+- **Прокси и IP:** `X-Forwarded-For` принимается только от loopback-прокси
+  (`lan_server.py` его выставляет). При необходимости доверие отключается
+  `FINHELL_TRUST_PROXY=0`. Лимиты хранятся в памяти процесса, поэтому при
+  нескольких workers/инстансах нужен внешний rate limiter (Redis и т.п.).
+- **Платежи:** вебхук ЮKassa перепроверяет и успех, и отмену платежа через
+  API ЮKassa (id, статус, метаданные `order_id`); сумма и валюта
+  перепроверяются при начислении. Повторное начисление идемпотентно.
+
 ## Что умеет v2
 
 - **Вход:** капитал, взнос, горизонт 1–600 месяцев, риск-профиль, ликвидность,
@@ -81,7 +128,7 @@
   блокирует выдуманные числа; провайдеры OpenAI/Anthropic/YandexGPT/GigaChat
   опциональны, без ключей работает шаблонный режим.
 - **Авторизация:** регистрация и вход по email и паролю. Пароли хранятся в
-  SQLite только как PBKDF2-HMAC-SHA256 хеши (210 000 итераций, индивидуальная
+  SQLite только как PBKDF2-HMAC-SHA256 хеши (600 000 итераций, индивидуальная
   соль), токен — HMAC-SHA256 подпись со сроком 30 дней. Расчёты, задания и
   AI-методы доступны только после входа.
 - **Токены и монетизация:** каждый расчёт стоит 1 токен. Токены можно

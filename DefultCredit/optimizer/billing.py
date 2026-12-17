@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -42,6 +43,7 @@ from . import auth
 CURRENCY = "RUB"
 YOOKASSA_API = "https://api.yookassa.ru/v3"
 ALLOWED_RETURN_PATHS = {"/optimizer", "/calculators"}
+PAYMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 # Цены хранятся в копейках, чтобы не зависеть от плавающей точки.
 TOKEN_PACKS: tuple[Dict[str, Any], ...] = (
@@ -187,6 +189,10 @@ class PaymentProviderError(BillingError):
 
 class PaymentVerificationError(BillingError):
     pass
+
+
+class TooManyOrders(BillingError):
+    """У пользователя слишком много незавершённых заказов."""
 
 
 # ---------------------------------------------------------------------------
@@ -383,32 +389,64 @@ def create_checkout(
         else None
     )
 
-    with closing(auth._connect()) as connection, connection:
-        connection.execute(
-            """
-            INSERT INTO billing_orders
-                (id, user_id, product_id, product_kind, title, amount, currency,
-                 status, provider, demo_token_hash, confirmation_url, return_path,
-                 created_at, meta)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
-            """,
-            (
+    pending_limit = 20
+    try:
+        pending_limit = max(1, int(_env("FINHELL_MAX_PENDING_ORDERS", "20")))
+    except ValueError:
+        pass
+
+    with closing(auth._connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            pending = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) AS total FROM billing_orders
+                    WHERE user_id = ? AND status = 'pending'
+                    """,
+                    (user_id,),
+                ).fetchone()["total"]
+            )
+            if pending >= pending_limit:
+                raise TooManyOrders(
+                    "Слишком много незавершённых заказов. "
+                    "Оплатите или дождитесь отмены предыдущих."
+                )
+            connection.execute(
+                """
+                INSERT INTO billing_orders
+                    (id, user_id, product_id, product_kind, title, amount, currency,
+                     status, provider, demo_token_hash, confirmation_url, return_path,
+                     created_at, meta)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    order_id,
+                    user_id,
+                    product["id"],
+                    product["kind"],
+                    product["title"],
+                    int(product["price_kopecks"]),
+                    CURRENCY,
+                    provider,
+                    demo_hash,
+                    confirmation_url,
+                    return_path,
+                    created_at,
+                    "",
+                ),
+            )
+            _log_event(
+                connection,
                 order_id,
-                user_id,
-                product["id"],
-                product["kind"],
-                product["title"],
-                int(product["price_kopecks"]),
-                CURRENCY,
                 provider,
-                demo_hash,
-                confirmation_url,
-                return_path,
-                created_at,
-                "",
-            ),
-        )
-        _log_event(connection, order_id, provider, "created", {"product_id": product_id})
+                "created",
+                {"product_id": product_id},
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
 
     if provider == "yookassa":
         try:
@@ -635,6 +673,11 @@ def _fulfill_order(
                 {"payment_id": provider_payment_id},
             )
             connection.commit()
+        except sqlite3.IntegrityError as exc:
+            connection.rollback()
+            raise PaymentVerificationError(
+                "Этот платёж уже привязан к другому заказу."
+            ) from exc
         except Exception:
             connection.rollback()
             raise
@@ -800,7 +843,13 @@ def _create_yookassa_payment(
 
 
 def fetch_yookassa_payment(payment_id: str) -> Dict[str, Any]:
-    return _yookassa_request("GET", f"/payments/{urllib.parse.quote(payment_id)}")
+    value = str(payment_id or "")
+    if not PAYMENT_ID_RE.fullmatch(value):
+        raise PaymentVerificationError("Некорректный id платежа ЮKassa.")
+    return _yookassa_request(
+        "GET",
+        f"/payments/{urllib.parse.quote(value, safe='')}",
+    )
 
 
 def handle_yookassa_webhook(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -819,29 +868,33 @@ def handle_yookassa_webhook(payload: Dict[str, Any]) -> Dict[str, Any]:
     payment_id = str(obj.get("id") or "")
     metadata = obj.get("metadata") or {}
     order_id = str(metadata.get("order_id") or "") if isinstance(metadata, dict) else ""
-    if not payment_id:
-        raise PaymentVerificationError("В уведомлении нет id платежа.")
+    if not PAYMENT_ID_RE.fullmatch(payment_id):
+        raise PaymentVerificationError("В уведомлении нет корректного id платежа.")
 
-    if event == "payment.canceled":
-        if order_id:
-            _mark_canceled(order_id, "yookassa")
-        return {"status": "ok", "event": event}
-
-    if event != "payment.succeeded":
+    if event not in {"payment.succeeded", "payment.canceled"}:
         return {"status": "ignored", "event": event}
 
     if not order_id:
         raise PaymentVerificationError("В платеже нет order_id.")
+    # Статус и метаданные перепроверяются через API ЮKassa и для отмены:
+    # поддельное уведомление не должно отменять чужой заказ.
     payment = fetch_yookassa_payment(payment_id)
     if str(payment.get("id") or "") != payment_id:
         raise PaymentVerificationError("ЮKassa вернула другой платёж.")
-    if str(payment.get("status") or "") != "succeeded" or not payment.get("paid"):
-        raise PaymentVerificationError("Платёж ещё не подтверждён ЮKassa.")
     payment_metadata = payment.get("metadata") or {}
     if not isinstance(payment_metadata, dict) or str(
         payment_metadata.get("order_id") or ""
     ) != order_id:
         raise PaymentVerificationError("order_id не совпадает с платежом.")
+
+    if event == "payment.canceled":
+        if str(payment.get("status") or "") != "canceled":
+            raise PaymentVerificationError("Платёж не отменён в ЮKassa.")
+        _mark_canceled(order_id, "yookassa")
+        return {"status": "ok", "event": event}
+
+    if str(payment.get("status") or "") != "succeeded" or not payment.get("paid"):
+        raise PaymentVerificationError("Платёж ещё не подтверждён ЮKassa.")
     result = _fulfill_order(
         order_id,
         provider_payment_id=payment_id,

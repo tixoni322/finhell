@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -22,6 +23,23 @@ from .models import JobStatus, OptimizeRequest, OptimizeResponse
 
 JOB_TTL_SECONDS = 60 * 60
 MAX_JOBS = 100
+
+logger = logging.getLogger(__name__)
+
+
+class JobQueueFullError(Exception):
+    """Очередь фоновых расчётов переполнена."""
+
+
+class JobLimitError(Exception):
+    """У пользователя слишком много активных расчётов."""
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
 
 
 def _now_iso() -> str:
@@ -53,6 +71,10 @@ class JobManager:
         )
         self._jobs: Dict[str, Job] = {}
         self._lock = threading.Lock()
+        self.max_active = _env_int("OPTIMIZER_MAX_ACTIVE_JOBS", 64)
+        self.max_active_per_user = _env_int(
+            "OPTIMIZER_MAX_ACTIVE_JOBS_PER_USER", 3
+        )
 
     def _cleanup_locked(self) -> None:
         now = time.time()
@@ -86,8 +108,29 @@ class JobManager:
         )
         with self._lock:
             self._cleanup_locked()
+            active = [
+                item
+                for item in self._jobs.values()
+                if item.status in {"queued", "running"}
+            ]
+            if len(active) >= self.max_active:
+                raise JobQueueFullError(
+                    "Очередь расчётов переполнена. Попробуйте через минуту."
+                )
+            if user_id is not None:
+                own = sum(1 for item in active if item.user_id == user_id)
+                if own >= self.max_active_per_user:
+                    raise JobLimitError(
+                        "Слишком много активных расчётов. "
+                        "Дождитесь завершения предыдущих."
+                    )
             self._jobs[job_id] = job
-        self._executor.submit(self._run, job_id, request)
+        try:
+            self._executor.submit(self._run, job_id, request)
+        except Exception:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+            raise
         return job_id
 
     def _update(
@@ -129,7 +172,8 @@ class JobManager:
 
         try:
             result = run_optimization(request, progress_callback=progress_callback)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
+            logger.exception("Optimizer job %s failed", job_id)
             refund_user: Optional[str] = None
             refund_amount = 0
             with self._lock:
@@ -153,7 +197,7 @@ class JobManager:
                 status="error",
                 progress=100,
                 message="Ошибка расчёта",
-                error=f"{type(exc).__name__}: {exc}",
+                error="Внутренняя ошибка расчёта. Токены возвращены.",
             )
             return
         with self._lock:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -30,6 +31,8 @@ from .models import (
     AIChatResponse,
     AIExplanation,
 )
+
+logger = logging.getLogger(__name__)
 
 DISCLAIMER = (
     "Это не индивидуальная инвестиционная рекомендация. Расчёты основаны "
@@ -1417,8 +1420,12 @@ def stream_explanation(
     yield _sse("start", {"message": "Готовим объяснение", "context_id": context_id})
     try:
         explanation = explain(context_id=context_id, context=context, use_llm=use_llm)
-    except Exception as exc:  # noqa: BLE001
+    except ValueError as exc:
         yield _sse("error", {"message": str(exc)})
+        return
+    except Exception:  # noqa: BLE001
+        logger.exception("AI explanation stream failed")
+        yield _sse("error", {"message": "Внутренняя ошибка AI-сервиса."})
         return
     payload = explanation.model_dump()
     summary = explanation.summary
@@ -1449,8 +1456,12 @@ def stream_chat(
             history=history,
             use_llm=use_llm,
         )
-    except Exception as exc:  # noqa: BLE001
+    except ValueError as exc:
         yield _sse("error", {"message": str(exc)})
+        return
+    except Exception:  # noqa: BLE001
+        logger.exception("AI chat stream failed")
+        yield _sse("error", {"message": "Внутренняя ошибка AI-сервиса."})
         return
     text = response.answer
     chunk: List[str] = []

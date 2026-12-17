@@ -10,10 +10,11 @@ Swagger: http://127.0.0.1:8001/docs
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -30,8 +31,13 @@ try:
         effective_risk,
     )
     from .simulator_plan import DISCLAIMER, analyze_bond, run_simulation
+    from .optimizer import auth as auth_service, security
     from .optimizer.api import router as optimizer_router
     from .optimizer.billing_api import router as billing_router
+    from .optimizer.security import (
+        BodySizeLimitMiddleware,
+        SecurityHeadersMiddleware,
+    )
 except ImportError:  # запуск как обычного скрипта
     from simulator_engine import (
         DEFAULT_RISK_FACTORS,
@@ -44,8 +50,13 @@ except ImportError:  # запуск как обычного скрипта
         effective_risk,
     )
     from simulator_plan import DISCLAIMER, analyze_bond, run_simulation
+    from optimizer import auth as auth_service, security
     from optimizer.api import router as optimizer_router
     from optimizer.billing_api import router as billing_router
+    from optimizer.security import (
+        BodySizeLimitMiddleware,
+        SecurityHeadersMiddleware,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +255,23 @@ class BondRequest(BaseModel):
 # Приложение
 # ---------------------------------------------------------------------------
 
+# Проверяем критичные настройки безопасности до старта сервера: слишком
+# короткий секрет подписи токенов должен остановить запуск, а не тихо
+# ослабить аутентификацию.
+auth_service.validate_config()
+
+DOCS_ENABLED = os.getenv("FINHELL_DOCS_ENABLED", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv("FINHELL_ALLOWED_HOSTS", "").split(",")
+    if host.strip()
+]
+
 app = FastAPI(
     title="ФинХелл — экономический симулятор и оптимизатор капитала",
     description=(
@@ -255,6 +283,9 @@ app = FastAPI(
         "в v2 исключены."
     ),
     version="2.1.0",
+    docs_url="/docs" if DOCS_ENABLED else None,
+    redoc_url="/redoc" if DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if DOCS_ENABLED else None,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -263,6 +294,15 @@ if STATIC_DIR.exists():
 
 app.include_router(optimizer_router)
 app.include_router(billing_router)
+
+# Порядок в Starlette: последний добавленный middleware — самый внешний.
+# SecurityHeaders снаружи, чтобы заголовки получали и ответы 413/429.
+app.add_middleware(BodySizeLimitMiddleware)
+if ALLOWED_HOSTS:
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 @app.get("/calculators", response_class=HTMLResponse, include_in_schema=False)
@@ -359,7 +399,14 @@ def instruments() -> Dict[str, object]:
 
 
 @app.post("/simulate", tags=["Симулятор"], summary="Построить финансовый план")
-def simulate_endpoint(request: SimulationRequest) -> Dict[str, object]:
+def simulate_endpoint(
+    request: SimulationRequest,
+    http_request: Request,
+) -> Dict[str, object]:
+    security.enforce(
+        security.PUBLIC_IP,
+        security.ip_key("simulate", http_request),
+    )
     params = SimulationParams(
         initial_capital=request.initial_capital,
         monthly_contribution=request.monthly_contribution,
@@ -392,7 +439,14 @@ def simulate_endpoint(request: SimulationRequest) -> Dict[str, object]:
 
 
 @app.post("/bond/analyze", tags=["Облигации"], summary="Расчёт доходности облигации")
-def bond_endpoint(request: BondRequest) -> Dict[str, object]:
+def bond_endpoint(
+    request: BondRequest,
+    http_request: Request,
+) -> Dict[str, object]:
+    security.enforce(
+        security.PUBLIC_IP,
+        security.ip_key("bond", http_request),
+    )
     try:
         return analyze_bond(
             face_value=request.face_value,
@@ -409,4 +463,4 @@ def bond_endpoint(request: BondRequest) -> Dict[str, object]:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8001)
+    uvicorn.run(app, host="127.0.0.1", port=8001, server_header=False)

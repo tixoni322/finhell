@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from . import auth as auth_service
+from . import auth as auth_service, security
 from . import billing
 from .models import (
     BillingCatalog,
@@ -19,6 +20,8 @@ from .models import (
 
 router = APIRouter(prefix="/api/v2", tags=["Монетизация"])
 
+logger = logging.getLogger(__name__)
+
 
 def _billing_http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, billing.ProductNotFound):
@@ -30,7 +33,19 @@ def _billing_http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, billing.PaymentVerificationError):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, billing.PaymentProviderError):
-        return HTTPException(status_code=502, detail=str(exc))
+        # Детали ответа провайдера не отдаём клиенту: они могут содержать
+        # служебную информацию. Пишем их только в серверный лог.
+        logger.warning("Payment provider error: %s", exc)
+        return HTTPException(
+            status_code=502,
+            detail="Платёжный провайдер недоступен. Попробуйте позже.",
+        )
+    if isinstance(exc, billing.TooManyOrders):
+        return HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": "60"},
+        )
     return HTTPException(status_code=400, detail=str(exc))
 
 
@@ -73,6 +88,10 @@ def billing_checkout(
     request: CheckoutRequest,
     user: Dict[str, Any] = Depends(auth_service.current_user),
 ) -> Dict[str, Any]:
+    security.enforce(
+        security.CHECKOUT_USER,
+        security.user_key("checkout", user["id"]),
+    )
     try:
         return billing.create_checkout(
             user["id"],
@@ -114,7 +133,15 @@ def billing_order(
     response_model=BillingOrder,
     summary="Данные заказа для страницы демо-оплаты",
 )
-def billing_demo_info(order_id: str, token: str = "") -> Dict[str, Any]:
+def billing_demo_info(
+    order_id: str,
+    http_request: Request,
+    token: str = "",
+) -> Dict[str, Any]:
+    security.enforce(
+        security.DEMO_IP,
+        security.ip_key("demo", http_request),
+    )
     try:
         return billing.demo_order_info(order_id, token)
     except Exception as exc:
@@ -129,7 +156,12 @@ def billing_demo_info(order_id: str, token: str = "") -> Dict[str, Any]:
 def billing_demo_complete(
     order_id: str,
     request: DemoCompleteRequest,
+    http_request: Request,
 ) -> Dict[str, Any]:
+    security.enforce(
+        security.DEMO_IP,
+        security.ip_key("demo", http_request),
+    )
     try:
         return billing.complete_demo_order(order_id, request.token)
     except Exception as exc:
@@ -142,6 +174,10 @@ def billing_demo_complete(
     include_in_schema=True,
 )
 async def billing_yookassa_webhook(request: Request) -> Dict[str, Any]:
+    security.enforce(
+        security.WEBHOOK_IP,
+        security.ip_key("webhook", request),
+    )
     try:
         payload = await request.json()
     except Exception as exc:

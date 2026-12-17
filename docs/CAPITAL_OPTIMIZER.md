@@ -656,7 +656,7 @@ curl http://127.0.0.1:8002/api/v2/auth/me \
 Ответ регистрации и входа: `{"token": "...", "token_type": "bearer",
 "expires_in": 2592000, "user": {...}}`. Токен — HMAC-SHA256 подпись,
 действует 30 дней. Пароли хранятся в SQLite как PBKDF2-HMAC-SHA256
-(210 000 итераций, случайная соль). Публичные маршруты: `health`, `macro`,
+(600 000 итераций, случайная соль). Публичные маршруты: `health`, `macro`,
 `instruments`, `scenarios`, `compare/*`; `optimize`, `jobs`, `ai`, `tokens`
 требуют заголовок `Authorization: Bearer <token>`. Задания видны только их
 владельцу.
